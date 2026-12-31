@@ -1,9 +1,11 @@
 /* global process */
 import fs from 'fs';
+import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { loadCatalog } from './catalog.js';
+import { syncStorageFromMongo } from './storage.js';
 import { createInstrumentInfoBot } from './bot.js';
 import { getVoiceProviderInfo } from './transcribe.js';
 
@@ -24,15 +26,25 @@ if (process.env.ALLOW_INSECURE_TLS === 'true') {
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 }
 
+// Render Free Web Service requires binding to process.env.PORT
+const port = Number(process.env.PORT || 0);
+let healthServer = null;
+if (port > 0) {
+    healthServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ status: 'ok', service: 'instrument-info-bot' }));
+    });
+    healthServer.listen(port, '0.0.0.0', () => {
+        console.log(`🌐 Health server listening on port ${port}`);
+    });
+}
+
 const token = (process.env.INSTRUMENT_BOT_TOKEN || '').trim();
 const allowedIds = (process.env.INSTRUMENT_BOT_ALLOWED_IDS || '').trim();
 
 if (!token) {
-    console.error('❌ XATOLIK: .env faylida INSTRUMENT_BOT_TOKEN kiritilmagan!');
-    console.error('1. Telegram da @BotFather ga kiring va /newbot orqali yangi bot yarating.');
-    console.error('2. Berilgan tokenni loyihadagi .env fayliga quyidagicha qo\'shing:');
-    console.error('   INSTRUMENT_BOT_TOKEN=1234567890:AAExampleTokenHere');
-    console.error('3. Keyin qayta ishga tushiring: npm run info-bot');
+    console.error('❌ XATOLIK: INSTRUMENT_BOT_TOKEN kiritilmagan!');
+    console.error('Render -> Environment Variables bo\'limida INSTRUMENT_BOT_TOKEN ni kiriting.');
     process.exit(1);
 }
 
@@ -40,24 +52,25 @@ console.log('📦 Instrumentlar katalogi yuklanmoqda...');
 const { products, source } = await loadCatalog(true);
 console.log(`✅ Tayyor! ${products.length} ta instrument yuklandi (manba: ${source}).`);
 
+await syncStorageFromMongo();
+
 const voiceInfo = getVoiceProviderInfo();
 if (voiceInfo.enabled) {
     console.log(`🎙 Ovozli xabar (AI): YOQILGAN (${voiceInfo.provider} / ${voiceInfo.model})`);
 } else {
-    console.log('⚠️ Ovozli xabar (AI): O\'CHIRILGAN (.env da GEMINI_API_KEY yoki OPENAI_API_KEY yo\'q)');
+    console.log('⚠️ Ovozli xabar (AI): O\'CHIRILGAN (GEMINI_API_KEY yoki OPENAI_API_KEY kiritilmagan)');
 }
 
 const bot = createInstrumentInfoBot({ token, allowedIds });
 
-process.on('SIGINT', () => {
+const shutdown = () => {
     console.log('\nBot to\'xtatilmoqda...');
     bot.stop();
+    if (healthServer) healthServer.close();
     process.exit(0);
-});
+};
 
-process.on('SIGTERM', () => {
-    bot.stop();
-    process.exit(0);
-});
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 await bot.start();

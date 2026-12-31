@@ -1,6 +1,8 @@
+/* global process */
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import mongoose from 'mongoose';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -9,6 +11,20 @@ export const DATA_DIR = path.join(__dirname, 'data');
 export const ITEMS_DIR = path.join(DATA_DIR, 'items');
 export const JSON_FILE = path.join(DATA_DIR, 'instruments.json');
 export const MASTER_TXT_FILE = path.join(DATA_DIR, 'instruments_info.txt');
+
+const InstrumentInfoSchema = new mongoose.Schema({
+    id: { type: Number, required: true, unique: true },
+    name: { type: String, default: '' },
+    name_uz: { type: String, default: '' },
+    category: { type: String, default: '' },
+    price: { type: Number, default: null },
+    characteristics: { type: String, default: '' },
+    updatedAt: { type: String, default: '' },
+    updatedBy: { type: String, default: '' }
+}, { collection: 'instrument_infos' });
+
+const InstrumentInfo =
+    mongoose.models.instrument_infos || mongoose.model('instrument_infos', InstrumentInfoSchema);
 
 const ensureDirs = () => {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -49,7 +65,7 @@ const formatDate = (isoString) => {
 const formatSingleEntryText = (entry) => {
     const lines = [
         `ID: #${entry.id}`,
-        `Nomi: ${entry.name || entry.name_uz || ''}`,
+        `Nomi: ${entry.name || entry.name_uz || ''}`
     ];
     if (entry.category) {
         lines.push(`Kategoriya: ${entry.category}`);
@@ -65,6 +81,45 @@ const formatSingleEntryText = (entry) => {
     lines.push('Xarakteristika va tavsif:');
     lines.push(entry.characteristics || '');
     return lines.join('\n');
+};
+
+const isMongoReady = () => mongoose.connection.readyState === 1;
+
+export const syncStorageFromMongo = async () => {
+    ensureDirs();
+    if (!isMongoReady()) return;
+    try {
+        const docs = await InstrumentInfo.find({}).lean();
+        const local = loadAllSaved();
+        let mergedCount = 0;
+
+        for (const doc of docs) {
+            const key = String(doc.id);
+            const entry = {
+                id: doc.id,
+                name: doc.name || doc.name_uz || '',
+                name_uz: doc.name_uz || doc.name || '',
+                category: doc.category || '',
+                price: doc.price ?? null,
+                characteristics: doc.characteristics || '',
+                updatedAt: doc.updatedAt || new Date().toISOString(),
+                updatedBy: doc.updatedBy || ''
+            };
+            const existing = local[key];
+            if (!existing || new Date(entry.updatedAt) >= new Date(existing.updatedAt || 0)) {
+                local[key] = entry;
+                mergedCount++;
+            }
+        }
+
+        if (docs.length > 0) {
+            atomicWriteFile(JSON_FILE, JSON.stringify(local, null, 2));
+            regenerateMasterTxt(local);
+            console.log(`[Storage] MongoDB dan ${mergedCount} ta saqlangan instrument sinxronlandi.`);
+        }
+    } catch (err) {
+        console.warn('[Storage] MongoDB sinxronizatsiyasida xatolik:', err.message);
+    }
 };
 
 export const loadAllSaved = () => {
@@ -114,7 +169,7 @@ export const saveInstrumentInfo = (product, characteristics, updatedBy = '') => 
     const now = new Date().toISOString();
 
     const entry = {
-        id: product.id,
+        id: Number(product.id),
         name: product.name || product.name_uz || '',
         name_uz: product.name_uz || product.name || '',
         category: product.category_name || '',
@@ -126,16 +181,23 @@ export const saveInstrumentInfo = (product, characteristics, updatedBy = '') => 
 
     allSaved[idKey] = entry;
 
-    // 1. Save JSON database
+    // 1. Save JSON database locally
     atomicWriteFile(JSON_FILE, JSON.stringify(allSaved, null, 2));
 
-    // 2. Save individual .txt file
+    // 2. Save individual .txt file locally
     const itemFileName = `${product.id}_${sanitizeFilename(entry.name)}.txt`;
     const itemFilePath = path.join(ITEMS_DIR, itemFileName);
     atomicWriteFile(itemFilePath, formatSingleEntryText(entry) + '\n');
 
-    // 3. Regenerate master .txt file
+    // 3. Regenerate master .txt file locally
     regenerateMasterTxt(allSaved);
+
+    // 4. Persist to MongoDB asynchronously so Render restarts never lose data
+    if (isMongoReady()) {
+        InstrumentInfo.updateOne({ id: entry.id }, { $set: entry }, { upsert: true }).catch((err) => {
+            console.error('[Storage] MongoDB ga saqlashda xatolik:', err.message);
+        });
+    }
 
     return {
         entry,
@@ -156,7 +218,6 @@ export const deleteInstrumentInfo = (productId) => {
     delete allSaved[idKey];
     atomicWriteFile(JSON_FILE, JSON.stringify(allSaved, null, 2));
 
-    // Remove matching individual .txt file(s)
     try {
         const files = fs.readdirSync(ITEMS_DIR);
         for (const f of files) {
@@ -169,6 +230,13 @@ export const deleteInstrumentInfo = (productId) => {
     }
 
     regenerateMasterTxt(allSaved);
+
+    if (isMongoReady()) {
+        InstrumentInfo.deleteOne({ id: Number(productId) }).catch((err) => {
+            console.error('[Storage] MongoDB dan o\'chirishda xatolik:', err.message);
+        });
+    }
+
     return true;
 };
 
