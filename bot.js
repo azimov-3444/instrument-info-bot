@@ -8,14 +8,19 @@ import {
 } from './catalog.js';
 import {
     MASTER_TXT_FILE,
+    AI_JSONL_FILE,
     loadAllSaved,
     getSavedInfo,
     saveInstrumentInfo,
     deleteInstrumentInfo,
     getRecentSaved,
-    regenerateMasterTxt
+    regenerateExports
 } from './storage.js';
-import { transcribeAudioBuffer, getVoiceProviderInfo } from './transcribe.js';
+import {
+    transcribeAudioBuffer,
+    structureInstrumentDescription,
+    getAIProviderInfo
+} from './transcribe.js';
 
 const TELEGRAM_API = 'https://api.telegram.org/bot';
 const TELEGRAM_FILE_API = 'https://api.telegram.org/file/bot';
@@ -71,6 +76,7 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
                 productId: null,
                 appendMode: false,
                 draftLines: [],
+                aiDraft: null,
                 lastQuery: '',
                 lastResults: []
             });
@@ -84,6 +90,7 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
         state.productId = null;
         state.appendMode = false;
         state.draftLines = [];
+        state.aiDraft = null;
     };
 
     const apiCall = async (method, payload = {}) => {
@@ -341,15 +348,23 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
 
         if (saved) {
             resetDraft(chatId);
-            const savedText = [
-                '✅ <b>Bu instrument uchun saqlangan ma\'lumot:</b>',
-                '',
-                escapeHtml(saved.characteristics),
-                '',
-                'Nima qilmoqchisiz?'
-            ].join('\n');
+            const parts = ['✅ <b>Bu instrument uchun saqlangan ma\'lumot:</b>'];
+            if (saved.website_description) {
+                parts.push('', '🌐 <b>Veb-sayt opisaniyasi:</b>', escapeHtml(truncate(saved.website_description, 1000)));
+            }
+            const knowledge = saved.ai_knowledge || saved.characteristics || '';
+            if (knowledge) {
+                parts.push('', '🤖 <b>AI-yordamchi bazasi:</b>', escapeHtml(truncate(knowledge, 1600)));
+            }
+            if (Array.isArray(saved.specs) && saved.specs.length > 0) {
+                parts.push('', `⚙️ <b>Xususiyatlar:</b> ${saved.specs.length} ta`);
+            }
+            if (Array.isArray(saved.faq) && saved.faq.length > 0) {
+                parts.push(`❓ <b>FAQ:</b> ${saved.faq.length} ta savol-javob`);
+            }
+            parts.push('', 'Nima qilmoqchisiz?');
 
-            await sendMessage(chatId, savedText, {
+            await sendMessage(chatId, parts.join('\n'), {
                 reply_markup: {
                     inline_keyboard: [
                         [
@@ -382,10 +397,10 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
         const prompt = [
             title,
             '',
-            'O\'zbek tilida ushbu instrument haqida barcha xarakteristikalar va ma\'lumotlarni <b>matn</b> yoki <b>🎙 ovozli xabar (golosovoy)</b> qilib yuboring.',
-            '<i>Bir nechta matn yoki ovozli xabar yuborishingiz mumkin — hammasi bitta matnga birlashtiriladi.</i>',
+            'O\'zbek tilida (bemalol jaydari tilda) ushbu instrument haqida barcha ma\'lumotlarni <b>matn</b> yoki <b>🎙 golosovoy</b> qilib yuboring.',
+            '<i>Bir nechta xabar/golosovoy yuborishingiz mumkin — oxirida AI hammasini to\'g\'irlab, veb-sayt opisaniyasi va AI-yordamchi bazasi formatiga keltirib saqlaydi.</i>',
             '',
-            'Yozib bo\'lgach <b>«💾 Saqlash»</b> tugmasini bosing.'
+            'Tugatgach <b>«✨ AI tartiblab tayyorlasin»</b> tugmasini bosing.'
         ].join('\n');
 
         await sendMessage(chatId, prompt, {
@@ -405,7 +420,7 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
         const pct = total > 0 ? ((savedCount / total) * 100).toFixed(1) : '0.0';
         const recent = getRecentSaved(5);
 
-        const voiceInfo = getVoiceProviderInfo();
+        const voiceInfo = getAIProviderInfo();
         const voiceStatus = voiceInfo.enabled
             ? `✅ Yoqilgan (${voiceInfo.provider}: <code>${voiceInfo.model}</code>)`
             : '⚠️ O\'chirilgan (AI token kiritilmagan)';
@@ -442,12 +457,18 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
             return;
         }
 
-        regenerateMasterTxt(savedMap);
+        regenerateExports(savedMap);
         await sendDocumentFile(
             chatId,
             MASTER_TXT_FILE,
             'instruments_info.txt',
-            `📄 <b>Instrumentlar xarakteristikalari</b>\nJami: <b>${count}</b> ta instrument`
+            `📄 <b>Instrumentlar bilimlar bazasi (TXT)</b>\nJami: <b>${count}</b> ta instrument\n<i>Ichida veb-sayt opisaniyasi + AI-yordamchi matnlari bor.</i>`
+        );
+        await sendDocumentFile(
+            chatId,
+            AI_JSONL_FILE,
+            'ai_knowledge_base.jsonl',
+            `🤖 <b>AI Server / RAG uchun tayyor baza (JSONL)</b>\nJami: <b>${count}</b> ta yozuv`
         );
     };
 
@@ -476,11 +497,23 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
     const appendDraftAndShowPreview = async (chatId, addedText, sourceLabel = '') => {
         const state = getState(chatId);
         state.draftLines.push(addedText);
+        state.aiDraft = null;
         const combined = state.draftLines.join('\n');
         const product = await getProductById(state.productId);
         const productTitle = product ? `#${product.id} ${product.name_uz || product.name}` : `#${state.productId}`;
-        const preview = combined.length > 3000 ? combined.slice(0, 3000) + '\n…' : combined;
+        const preview = combined.length > 2600 ? combined.slice(0, 2600) + '\n…' : combined;
         const headerPrefix = sourceLabel ? `${sourceLabel}\n` : '';
+        const aiReady = getAIProviderInfo().enabled;
+
+        const keyboard = [];
+        if (aiReady) {
+            keyboard.push([{ text: '✨ AI tartiblab tayyorlasin', callback_data: 'draft_ai' }]);
+        }
+        keyboard.push([
+            { text: aiReady ? '💾 Asl holicha saqlash' : '💾 Saqlash', callback_data: 'draft_save_raw' },
+            { text: '🧹 Tozalash', callback_data: 'draft_clear' }
+        ]);
+        keyboard.push([{ text: '❌ Bekor qilish', callback_data: 'draft_cancel' }]);
 
         await sendMessage(
             chatId,
@@ -489,24 +522,55 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
                 '',
                 `<i>${escapeHtml(preview)}</i>`,
                 '',
-                'Yana matn/golosovoy yuborishingiz yoki <b>«💾 Saqlash»</b> tugmasini bosishingiz mumkin:'
+                aiReady
+                    ? 'Yana matn/golosovoy qo\'shishingiz yoki <b>«✨ AI tartiblab tayyorlasin»</b> tugmasini bosishingiz mumkin:'
+                    : 'Yana qo\'shimcha yozishingiz yoki <b>«💾 Saqlash»</b> tugmasini bosishingiz mumkin:'
             ].join('\n'),
-            {
-                reply_markup: {
-                    inline_keyboard: [
-                        [
-                            { text: '💾 Saqlash', callback_data: 'draft_save' },
-                            { text: '🧹 Tozalash', callback_data: 'draft_clear' }
-                        ],
-                        [{ text: '❌ Bekor qilish', callback_data: 'draft_cancel' }]
-                    ]
-                }
-            }
+            { reply_markup: { inline_keyboard: keyboard } }
         );
     };
 
+    const formatAIPreviewMessage = (product, structured) => {
+        const lines = [
+            `✨ <b>AI tayyorladi — #${product.id} ${escapeHtml(product.name_uz || product.name)}</b>`
+        ];
+
+        if (structured.website_description) {
+            lines.push(
+                '',
+                '🌐 <b>Veb-sayt opisaniyasi:</b>',
+                escapeHtml(truncate(structured.website_description, 1000))
+            );
+        }
+
+        if (structured.ai_knowledge) {
+            lines.push(
+                '',
+                '🤖 <b>AI-yordamchi bilimlar bazasi:</b>',
+                escapeHtml(truncate(structured.ai_knowledge, 1400))
+            );
+        }
+
+        if (Array.isArray(structured.specs) && structured.specs.length > 0) {
+            lines.push('', '⚙️ <b>Texnik xususiyatlar:</b>');
+            for (const s of structured.specs.slice(0, 8)) {
+                lines.push(`• ${escapeHtml(s.label)}: ${escapeHtml(s.value)}`);
+            }
+            if (structured.specs.length > 8) {
+                lines.push(`<i>… va yana ${structured.specs.length - 8} ta</i>`);
+            }
+        }
+
+        if (Array.isArray(structured.faq) && structured.faq.length > 0) {
+            lines.push('', `❓ <b>AI uchun FAQ:</b> ${structured.faq.length} ta savol-javob tayyorlandi`);
+        }
+
+        lines.push('', 'Hammasi to\'g\'rimi? Tasdiqlab saqlang:');
+        return lines.join('\n');
+    };
+
     const handleVoiceOrAudio = async (chatId, media) => {
-        const voiceInfo = getVoiceProviderInfo();
+        const voiceInfo = getAIProviderInfo();
         if (!voiceInfo.enabled) {
             await sendMessage(
                 chatId,
@@ -749,8 +813,18 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
         if (data === 'draft_clear') {
             const state = getState(chatId);
             state.draftLines = [];
+            state.aiDraft = null;
             await answerCallback(cb.id, 'Matn tozalandi');
-            await sendMessage(chatId, '🧹 Qoralama tozalandi. Qaytadan yozib yuboring:');
+            await sendMessage(chatId, '🧹 Qoralama tozalandi. Qaytadan matn yoki golosovoy yuboring:');
+            return;
+        }
+
+        if (data === 'draft_more') {
+            await answerCallback(cb.id);
+            await sendMessage(
+                chatId,
+                '➕ Qo\'shimcha matn yoki 🎙 golosovoy yuboring — avvalgi ma\'lumotlarga qo\'shiladi.'
+            );
             return;
         }
 
@@ -763,7 +837,125 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
             return;
         }
 
-        if (data === 'draft_save') {
+        if (data === 'draft_ai') {
+            const state = getState(chatId);
+            if (state.mode !== 'describing' || state.productId === null || state.draftLines.length === 0) {
+                await answerCallback(cb.id, 'Avval ma\'lumot yuboring');
+                return;
+            }
+            const product = await getProductById(state.productId);
+            if (!product) {
+                resetDraft(chatId);
+                await answerCallback(cb.id, 'Instrument topilmadi');
+                return;
+            }
+
+            await answerCallback(cb.id, 'AI tayyorlamoqda...');
+            const waitMsg = await sendMessage(
+                chatId,
+                '🤖 <i>AI ma\'lumotlarni tahlil qilib, veb-sayt opisaniyasi va AI-yordamchi bazasi formatiga keltirmoqda...</i>'
+            );
+
+            try {
+                let fullRawText = state.draftLines.join('\n').trim();
+                if (state.appendMode) {
+                    const existing = getSavedInfo(product.id);
+                    const prevRaw = existing?.raw_input || existing?.ai_knowledge || existing?.characteristics || '';
+                    if (prevRaw) {
+                        fullRawText = `${prevRaw}\n${fullRawText}`;
+                    }
+                }
+
+                const structured = await structureInstrumentDescription(product, fullRawText);
+                state.aiDraft = {
+                    ...structured,
+                    raw_input: fullRawText,
+                    ai_formatted: true
+                };
+
+                if (waitMsg?.message_id) {
+                    apiCall('deleteMessage', { chat_id: chatId, message_id: waitMsg.message_id }).catch(() => {});
+                }
+
+                await sendMessage(chatId, formatAIPreviewMessage(product, structured), {
+                    reply_markup: {
+                        inline_keyboard: [
+                            [{ text: '✅ Tasdiqlab saqlash', callback_data: 'draft_save_ai' }],
+                            [
+                                { text: '🔄 AI qayta yozsin', callback_data: 'draft_ai' },
+                                { text: '➕ Yana qo\'shish', callback_data: 'draft_more' }
+                            ],
+                            [
+                                { text: '💾 Asl holicha saqlash', callback_data: 'draft_save_raw' },
+                                { text: '❌ Bekor qilish', callback_data: 'draft_cancel' }
+                            ]
+                        ]
+                    }
+                });
+            } catch (err) {
+                const errText = `❌ AI tartiblashda xatolik:\n<code>${escapeHtml(err.message)}</code>\n\nXohlasangiz «💾 Asl holicha saqlash» tugmasi bilan saqlab qo'yishingiz mumkin.`;
+                if (waitMsg?.message_id) {
+                    await apiCall('editMessageText', {
+                        chat_id: chatId,
+                        message_id: waitMsg.message_id,
+                        text: errText,
+                        parse_mode: 'HTML',
+                        reply_markup: {
+                            inline_keyboard: [
+                                [
+                                    { text: '🔄 Qayta urinish', callback_data: 'draft_ai' },
+                                    { text: '💾 Asl holicha saqlash', callback_data: 'draft_save_raw' }
+                                ]
+                            ]
+                        }
+                    }).catch(() => sendMessage(chatId, errText));
+                } else {
+                    await sendMessage(chatId, errText);
+                }
+            }
+            return;
+        }
+
+        if (data === 'draft_save_ai') {
+            const state = getState(chatId);
+            if (state.mode !== 'describing' || state.productId === null || !state.aiDraft) {
+                await answerCallback(cb.id, 'Saqlash uchun AI matni topilmadi');
+                return;
+            }
+            const product = await getProductById(state.productId);
+            if (!product) {
+                resetDraft(chatId);
+                await answerCallback(cb.id, 'Instrument topilmadi');
+                return;
+            }
+
+            const author = formatUserLabel(cb.from);
+            const result = saveInstrumentInfo(product, state.aiDraft, author);
+            const { count: totalCount } = getCatalogMeta();
+            resetDraft(chatId);
+
+            await answerCallback(cb.id, 'Saqlandi!');
+            await sendMessage(
+                chatId,
+                [
+                    '✅ <b>AI formatida saqlandi!</b>',
+                    `🛠 <b>#${product.id} ${escapeHtml(product.name_uz || product.name)}</b>`,
+                    `📊 Jami yig'ilgan: <b>${result.totalSaved} / ${totalCount}</b> ta`,
+                    '',
+                    'Saqlandi: <code>instruments_info.txt</code>, <code>ai_knowledge_base.jsonl</code> va MongoDB.'
+                ].join('\n'),
+                {
+                    reply_markup: {
+                        inline_keyboard: [
+                            [{ text: '📋 Keyingi yozilmaganlar', callback_data: 'np:0' }]
+                        ]
+                    }
+                }
+            );
+            return;
+        }
+
+        if (data === 'draft_save_raw' || data === 'draft_save') {
             const state = getState(chatId);
             if (state.mode !== 'describing' || state.productId === null || state.draftLines.length === 0) {
                 await answerCallback(cb.id, 'Saqlash uchun matn yozilmagan');
@@ -780,13 +972,23 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
             let finalText = state.draftLines.join('\n').trim();
             if (state.appendMode) {
                 const existing = getSavedInfo(product.id);
-                if (existing?.characteristics) {
-                    finalText = `${existing.characteristics}\n${finalText}`;
+                const prevText = existing?.raw_input || existing?.characteristics || '';
+                if (prevText) {
+                    finalText = `${prevText}\n${finalText}`;
                 }
             }
 
             const author = formatUserLabel(cb.from);
-            const result = saveInstrumentInfo(product, finalText, author);
+            const result = saveInstrumentInfo(
+                product,
+                {
+                    raw_input: finalText,
+                    ai_knowledge: finalText,
+                    website_description: '',
+                    ai_formatted: false
+                },
+                author
+            );
             const { count: totalCount } = getCatalogMeta();
             resetDraft(chatId);
 
@@ -794,11 +996,11 @@ export const createInstrumentInfoBot = ({ token, allowedIds = '' }) => {
             await sendMessage(
                 chatId,
                 [
-                    `✅ <b>Saqlandi!</b>`,
+                    '✅ <b>Saqlandi!</b>',
                     `🛠 <b>#${product.id} ${escapeHtml(product.name_uz || product.name)}</b>`,
                     `📊 Jami yig'ilgan: <b>${result.totalSaved} / ${totalCount}</b> ta`,
                     '',
-                    'Ma\'lumotlar <code>instruments_info.txt</code> va alohida <code>.txt</code> faylga yozildi.'
+                    'Ma\'lumotlar <code>instruments_info.txt</code>, <code>ai_knowledge_base.jsonl</code> va MongoDB ga yozildi.'
                 ].join('\n'),
                 {
                     reply_markup: {
